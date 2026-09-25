@@ -746,12 +746,19 @@ static int nvt_parse_dt(struct device *dev)
 	struct device_node *np = dev->of_node;
 	ts->irq_gpio = of_get_named_gpio_flags(np, "novatek,irq-gpio", 0, &ts->irq_flags);
 	NVT_LOG("novatek,irq-gpio=%d\n", ts->irq_gpio);
+#if NVT_TOUCH_SUPPORT_HW_RST
+	ts->reset_gpio = of_get_named_gpio_flags(np, "novatek,reset-gpio", 0, &ts->reset_flags);
+	NVT_LOG("novatek,reset-gpio=%d\n", ts->reset_gpio);
+#endif
 	return 0;
 }
 #else
 static int nvt_parse_dt(struct device *dev)
 {
 	ts->irq_gpio = NVTTOUCH_INT_PIN;
+#if NVT_TOUCH_SUPPORT_HW_RST
+	ts->reset_gpio = NVTTOUCH_RST_PIN;
+#endif
 	return 0;
 }
 #endif
@@ -763,9 +770,30 @@ Description:
 return:
 	Executive outcomes. 0---succeed. not 0---failed.
 *******************************************************/
+#if NVT_TOUCH_SUPPORT_HW_RST
+static void nvt_hw_reset(struct nvt_ts_data *ts)
+{
+	gpio_set_value(ts->reset_gpio, 0);
+	msleep(20);
+	gpio_set_value(ts->reset_gpio, 1);
+	msleep(40);
+}
+#endif
+
 static int nvt_gpio_config(struct nvt_ts_data *ts)
 {
 	int32_t ret = 0;
+
+#if NVT_TOUCH_SUPPORT_HW_RST
+	if (gpio_is_valid(ts->reset_gpio)) {
+		ret = gpio_request_one(ts->reset_gpio, GPIOF_OUT_INIT_LOW, "NVT-tp-rst");
+		if (ret) {
+			NVT_ERR("Failed to request NVT-tp-rst GPIO: %d\n", ret);
+			return ret;
+		}
+		nvt_hw_reset(ts);
+	}
+#endif
 
 	/* request INT-pin (Input) */
 	if (gpio_is_valid(ts->irq_gpio)) {
@@ -779,6 +807,10 @@ static int nvt_gpio_config(struct nvt_ts_data *ts)
 
 	return ret;
 err_request_irq_gpio:
+#if NVT_TOUCH_SUPPORT_HW_RST
+	if (gpio_is_valid(ts->reset_gpio))
+		gpio_free(ts->reset_gpio);
+#endif
 	return ret;
 }
 
@@ -1154,47 +1186,24 @@ return:
 *******************************************************/
 #ifdef CONFIG_MACH_XIAOMI_TULIP
 extern int fts_touch;
-
-/*
- * Aftermarket panels may not answer the chip id check until the touch
- * controller is powered and reset. Only used when the normal probe fails,
- * so stock panels keep the original behaviour. The vcc_i2c vote is kept on
- * purpose: dropping it could switch off a rail the panel also depends on.
- */
-static int32_t nvt_ts_aftermarket_recover(struct i2c_client *client)
-{
-	struct device_node *np = client->dev.of_node;
-	struct regulator *vcc;
-	int rst;
-
-	NVT_LOG("chip not identified, trying aftermarket panel recovery\n");
-
-	vcc = regulator_get(&client->dev, "vcc_i2c");
-	if (!IS_ERR(vcc)) {
-		if (regulator_count_voltages(vcc) > 0 &&
-		    regulator_set_voltage(vcc, 1800000, 1800000))
-			NVT_ERR("vcc_i2c set_vtg failed\n");
-		if (regulator_enable(vcc))
-			NVT_ERR("vcc_i2c enable failed\n");
-	}
-
-	rst = of_get_named_gpio(np, "novatek,reset-gpio", 0);
-	if (gpio_is_valid(rst) &&
-	    !gpio_request_one(rst, GPIOF_OUT_INIT_LOW, "NVT-tp-rst")) {
-		msleep(20);
-		gpio_set_value(rst, 1);
-		msleep(40);
-		gpio_free(rst);
-	} else {
-		NVT_ERR("no usable reset gpio for recovery\n");
-	}
-
-	return nvt_ts_check_chip_ver_trim();
-}
 #endif
+
+static void nvt_release_resources(struct nvt_ts_data *ts)
+{
+	gpio_free(ts->irq_gpio);
+#if NVT_TOUCH_SUPPORT_HW_RST
+	if (gpio_is_valid(ts->reset_gpio))
+		gpio_free(ts->reset_gpio);
+#endif
+	if (ts->vcc_i2c) {
+		regulator_disable(ts->vcc_i2c);
+		regulator_put(ts->vcc_i2c);
+	}
+}
 
 static int32_t nvt_ts_probe(struct i2c_client *client, const struct i2c_device_id *id)
 {
+	struct regulator *vcc_i2c;
 	int32_t ret = 0;
 #if ((TOUCH_KEY_NUM > 0) || WAKEUP_GESTURE)
 	int32_t retry = 0;
@@ -1203,6 +1212,11 @@ static int32_t nvt_ts_probe(struct i2c_client *client, const struct i2c_device_i
 #ifdef CONFIG_TOUCHSCREEN_NVT_E7S
 	/* Both Novatek drivers match novatek,NVT-ts; leave whyred to nvt_touch_e7s. */
 	if (is_whyred)
+		return -ENODEV;
+#endif
+#ifdef CONFIG_MACH_XIAOMI_TULIP
+	/* The FocalTech and Novatek nodes share GPIOs on tulip. */
+	if (fts_touch == 1)
 		return -ENODEV;
 #endif
 	ts = kzalloc(sizeof(struct nvt_ts_data), GFP_KERNEL);
@@ -1229,34 +1243,36 @@ static int32_t nvt_ts_probe(struct i2c_client *client, const struct i2c_device_i
 	}
 
 	msleep(10);
-	
-	ts->vcc_i2c = regulator_get(&client->dev, "vcc_i2c-supply");
-	if (IS_ERR(ts->vcc_i2c))
-	{
-		ret = PTR_ERR(ts->vcc_i2c);
-		NVT_ERR("Regulator get failed vcc_i2c");
+
+	vcc_i2c = regulator_get(&client->dev, "vcc_i2c");
+	if (IS_ERR(vcc_i2c)) {
+		if (PTR_ERR(vcc_i2c) == -EPROBE_DEFER) {
+			ret = -EPROBE_DEFER;
+			goto err_check_functionality_failed;
+		}
+		NVT_ERR("Regulator get failed vcc_i2c: %ld\n", PTR_ERR(vcc_i2c));
+	} else {
+		if (regulator_count_voltages(vcc_i2c) > 0) {
+			ret = regulator_set_voltage(vcc_i2c, 1800000, 1800000);
+			if (ret)
+				NVT_ERR("Regulator set_vtg failed vcc_i2c: %d\n", ret);
+		}
+		ret = regulator_enable(vcc_i2c);
+		if (ret) {
+			NVT_ERR("Regulator vcc_i2c enable failed: %d\n", ret);
+			regulator_put(vcc_i2c);
+		} else {
+			ts->vcc_i2c = vcc_i2c;
+		}
 	}
 
-    if (regulator_count_voltages(ts->vcc_i2c) > 0)
-    {
-        ret = regulator_set_voltage(ts->vcc_i2c, 1800000, 1800000);
-        if (ret)
-        {
-            NVT_ERR("Regulator set_vtg failed vcc_i2c ");
-        }
-    }
-    ret = regulator_enable(ts->vcc_i2c);
-    if (ret)
-    {
-        NVT_ERR("Regulator vcc_i2c enable failed");
-    }
-
-
 	ret = nvt_ts_check_chip_ver_trim();
-#ifdef CONFIG_MACH_XIAOMI_TULIP
-	/* fts_touch == 1: FT8719 panel, which shares the reset gpio */
-	if (ret && fts_touch != 1)
-		ret = nvt_ts_aftermarket_recover(client);
+#if defined(CONFIG_MACH_XIAOMI_TULIP) && NVT_TOUCH_SUPPORT_HW_RST
+	/* Retry after the I2C supply is enabled for aftermarket panels. */
+	if (ret && gpio_is_valid(ts->reset_gpio)) {
+		nvt_hw_reset(ts);
+		ret = nvt_ts_check_chip_ver_trim();
+	}
 #endif
 	if (ret) {
 		NVT_ERR("chip is not identified\n");
@@ -1439,8 +1455,7 @@ err_create_nvt_wq_failed:
 	mutex_destroy(&ts->lock);
 err_chipvertrim_failed:
 err_check_functionality_failed:
-	gpio_free(ts->irq_gpio);
-
+	nvt_release_resources(ts);
 err_gpio_config_failed:
 	i2c_set_clientdata(client, NULL);
 	kfree(ts);
@@ -1465,6 +1480,7 @@ static int32_t nvt_ts_remove(struct i2c_client *client)
 	NVT_LOG("Removing driver...\n");
 	free_irq(client->irq, ts);
 	input_unregister_device(ts->input_dev);
+	nvt_release_resources(ts);
 	i2c_set_clientdata(client, NULL);
 	kfree(ts);
 	return 0;
@@ -1563,6 +1579,10 @@ static int32_t nvt_ts_resume(struct device *dev)
 
 	mutex_lock(&ts->lock);
 	NVT_LOG("start\n");
+#if NVT_TOUCH_SUPPORT_HW_RST
+	if (gpio_is_valid(ts->reset_gpio))
+		gpio_set_value(ts->reset_gpio, 1);
+#endif
 	nvt_bootloader_reset();
 	nvt_check_fw_reset_state(RESET_STATE_REK);
 
